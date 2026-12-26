@@ -89,6 +89,7 @@ class GatherAttnAux:
 
 def _check_types(
     kv_indices: Tensor,
+    local_indices: Tensor | None,
     attention_sink: Tensor | None,
     sliding_window_size: int,
     local_v: Tensor | None,
@@ -102,6 +103,7 @@ def _check_types(
     if not isinstance(kv_indices, Tensor):
         raise TypeError(f"kv_indices must be a torch.Tensor, got {type(kv_indices).__name__}.")
     for name, tensor in (
+        ("local_indices", local_indices),
         ("attention_sink", attention_sink),
         ("local_v", local_v),
         ("sparse_v", sparse_v),
@@ -138,6 +140,7 @@ def gather_attn(
     attention_sink: Tensor | None = ...,
     *,
     sliding_window_size: int = ...,
+    local_indices: Tensor | None = ...,
     cu_seqlens: Tensor | None = ...,
     cu_seqlens_k: Tensor | None = ...,
     impl: Impl | str = Impl.FUSED,
@@ -158,6 +161,7 @@ def gather_attn(
     attention_sink: Tensor | None = ...,
     *,
     sliding_window_size: int = ...,
+    local_indices: Tensor | None = ...,
     cu_seqlens: Tensor | None = ...,
     cu_seqlens_k: Tensor | None = ...,
     impl: Impl | str = Impl.FUSED,
@@ -177,6 +181,7 @@ def gather_attn(
     attention_sink: Tensor | None = None,
     *,
     sliding_window_size: int = 512,
+    local_indices: Tensor | None = None,
     cu_seqlens: Tensor | None = None,
     cu_seqlens_k: Tensor | None = None,
     impl: Impl | str = Impl.FUSED,
@@ -186,12 +191,14 @@ def gather_attn(
     local_v: Tensor | None = None,
     sparse_v: Tensor | None = None,
 ) -> Tensor | tuple[Tensor, GatherAttnAux]:
-    """Attend to selected sparse KV and a causal local window with one softmax.
+    """Attend to selected sparse KV and local KV with one softmax.
 
-    For query position t, let M_t be the multiset union of local positions
-    max(document_start, t - sliding_window_size + 1) <= j <= t and valid sparse
-    selections. Every sparse slot contributes separately, including duplicates;
-    local and sparse occurrences are not deduplicated. For each occurrence i::
+    For query position t, let M_t be the multiset union of the local positions
+    max(document_start, t - sliding_window_size + 1) <= j <= t (or the valid
+    selections from local_indices[..., t, :] when supplied) and valid sparse
+    selections from kv_indices[..., t, :]. Every sparse slot contributes separately,
+    including duplicates; local and sparse occurrences are not deduplicated. For
+    each occurrence i::
 
         z_i = scale * (dot(query.latent, kv_i.latent) + dot(query.rope, kv_i.rope))
         Z = sum_{i in M_t} exp(z_i) + exp(s_h)
@@ -220,13 +227,14 @@ def gather_attn(
             backend supports at most 65535 query heads for nonempty selections or windows; it
             splits large batches when their combined batch and head count exceeds 65535.
 
-        local_kv: Keys and values for the causal local window, as a bare tensor or
+        local_kv: Keys and values for the local branch, as a bare tensor or
             (latent, rope) pair matching query's form. The latent shape is
-            (batch_size, kv_heads, sequence_length, latent_dim); the paired RoPE
-            shape has the same leading dimensions and query's rope_dim. kv_heads
-            must divide num_heads and match sparse_kv.
-            None requires sliding_window_size=0. A supplied pool is still validated
-            when the window is zero.
+            (batch_size, kv_heads, sequence_length, latent_dim), or
+            local_sequence_length when local_indices are supplied; without packed
+            offsets local_sequence_length may differ from sequence_length. The paired
+            RoPE shape has the same leading dimensions and query's rope_dim. kv_heads
+            must divide num_heads and match sparse_kv. None requires
+            sliding_window_size=0 and no local_indices.
 
         sparse_kv: Candidate keys and values for the indexing branch, as a bare
             tensor or pair matching query's form. The latent shape is
@@ -255,7 +263,15 @@ def gather_attn(
 
         sliding_window_size: Non-negative Python int counting local keys, including
             the current position. Zero disables the local branch. The window is
-            clipped at the beginning of the query's document.
+            clipped at the beginning of the query's document. Ignored when
+            ``local_indices`` supplies the local selections.
+
+        local_indices: Optional int32 or int64 selections on query.device, shaped
+            (batch_size, sequence_length, num_local_topk), selecting rows of local_kv
+            instead of the sliding window. They follow kv_indices' document-local
+            packing, ignored-index rules, and duplicate multiplicity, but index
+            local_kv within cu_seqlens when packed. Requires local_kv and
+            impl="reference".
 
         cu_seqlens: Packed offsets shaped [N + 1] for batch-one inputs, as contiguous
             int32 on query.device. They partition queries and every local_kv
@@ -294,7 +310,7 @@ def gather_attn(
             the latent width, not the model's attention scale. Sink logits are not
             scaled.
 
-        local_v: Values for the local window, matching the batch, heads and tokens of local_kv
+        local_v: Values for the local branch, matching the batch, heads and tokens of local_kv
             and the width of sparse_v. Supply it when both sparse_v and local_kv are given.
 
         sparse_v: Values for the indexing branch, matching the batch, heads and tokens of sparse_kv.
@@ -339,9 +355,19 @@ def gather_attn(
     paired = query_rope is not None
     local_latent, local_rope = (None, None) if local_kv is None else _split_input(local_kv, "local_kv")
     sparse_latent, sparse_rope = _split_input(sparse_kv, "sparse_kv")
-    _check_types(kv_indices, attention_sink, sliding_window_size, local_v, sparse_v, cu_seqlens, cu_seqlens_k)
+    _check_types(
+        kv_indices,
+        local_indices,
+        attention_sink,
+        sliding_window_size,
+        local_v,
+        sparse_v,
+        cu_seqlens,
+        cu_seqlens_k,
+    )
     if (
         selected_impl is Impl.REFERENCE
+        or local_indices is not None
         or query_latent.ndim != 4
         or 0 in query_latent.shape
         or kv_indices.ndim != 3
@@ -367,6 +393,7 @@ def gather_attn(
             local_rope,
             sparse_v,
             local_v,
+            local_indices=local_indices,
         )
     if paired and scale is None:
         raise ValueError("Paired attention inputs require an explicit model scale.")
@@ -404,8 +431,11 @@ def gather_attn(
             local_rope=local_rope,
             local_v=local_v,
             sparse_v=sparse_v,
+            local_indices=local_indices,
         )
     else:
+        if local_indices is not None:
+            raise NotImplementedError("gather_attn supports local_indices only with impl='reference'.")
         if query_latent.device.type != "cuda":
             raise ValueError("fused gather_attn requires CUDA tensors; use impl='reference'")
         backend = options["backend"]

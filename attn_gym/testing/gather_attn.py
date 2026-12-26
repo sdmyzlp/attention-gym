@@ -22,6 +22,7 @@ class AttentionInputs:
     attention_sink: torch.Tensor | None
     cu_seqlens: torch.Tensor | None
     cu_seqlens_k: torch.Tensor | None
+    local_indices: torch.Tensor | None = None
 
     def kwargs(self):
         return vars(self).copy()
@@ -162,6 +163,12 @@ def make_gather_attn_test_inputs(
     return inputs
 
 
+def _gather_positions(kv: Tensor, indices: list[int], start: int, end: int) -> list[int]:
+    """Resolve document-local indices to positions in one query's KV pool span."""
+    limit = min(end - start, kv.shape[2] - start)
+    return [start + index for index in indices if 0 <= index < limit]
+
+
 def gather_attn_oracle(
     query: Tensor,
     local_kv: Tensor,
@@ -175,14 +182,16 @@ def gather_attn_oracle(
     cu_seqlens_k: Tensor | None = None,
     local_v: Tensor | None = None,
     sparse_v: Tensor | None = None,
+    local_indices: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Differentiable gather attention built one query position at a time.
 
-    Each query's key list is spelled out explicitly: its causal window clipped to the
-    document start, then every valid selected sparse index (repeats included). Query head
-    h reads KV head h // (heads // kv_heads), and values default to the keys. Computes in
-    the input dtype; pass FP64 operands for a tight oracle. Rows past the final packed
-    offset are outside the gather_attn contract and are not supported here.
+    Each query's key list is spelled out explicitly: its local selections (the causal
+    window clipped to the document start, or ``local_indices`` when supplied), then every
+    valid selected sparse index (repeats included). Query head h reads KV head
+    h // (heads // kv_heads), and values default to the keys. Computes in the input dtype;
+    pass FP64 operands for a tight oracle. Rows past the final packed offset are outside
+    the gather_attn contract and are not supported here.
     """
     batch, heads, tokens, head_dim = query.shape
     kv_heads = local_kv.shape[1]
@@ -192,6 +201,7 @@ def gather_attn_oracle(
     sink = None if attention_sink is None else attention_sink.to(query.dtype)
 
     indices = kv_indices.tolist()
+    local_ids = None if local_indices is None else local_indices.tolist()
     if cu_seqlens is not None:
         offsets, offsets_k = cu_seqlens.tolist(), cu_seqlens_k.tolist()
     outputs, lses = [], []
@@ -206,14 +216,17 @@ def gather_attn_oracle(
                 start = offsets[document]
                 sparse_start, sparse_end = offsets_k[document], offsets_k[document + 1]
             window_start = max(t - sliding_window_size + 1, start)
-            sparse_positions = [
-                sparse_start + index for index in indices[b][t] if 0 <= index < sparse_end - sparse_start
-            ]
-            keys = torch.cat((local_kv[b, :, window_start : t + 1], sparse_kv[b, :, sparse_positions]), dim=1)
+            sparse_positions = _gather_positions(sparse_kv, indices[b][t], sparse_start, sparse_end)
+            if local_ids is None:
+                local_positions = list(range(window_start, t + 1))
+            else:
+                document_end = local_kv.shape[2] if cu_seqlens is None else offsets[document + 1]
+                local_positions = _gather_positions(local_kv, local_ids[b][t], start, document_end)
+            keys = torch.cat((local_kv[b, :, local_positions], sparse_kv[b, :, sparse_positions]), dim=1)
             values = (
                 keys
                 if local_v is local_kv and sparse_v is sparse_kv
-                else torch.cat((local_v[b, :, window_start : t + 1], sparse_v[b, :, sparse_positions]), dim=1)
+                else torch.cat((local_v[b, :, local_positions], sparse_v[b, :, sparse_positions]), dim=1)
             )
             grouped_query = query[b, :, t].reshape(kv_heads, group, head_dim)
             logits = torch.einsum("kgd,knd->kgn", grouped_query, keys) * scale

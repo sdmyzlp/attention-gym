@@ -57,6 +57,7 @@ def check_inputs(
     local_rope: Tensor | None = None,
     sparse_v: Tensor | None = None,
     local_v: Tensor | None = None,
+    local_indices: Tensor | None = None,
 ) -> None:
     """Check the operand contract both implementations share, reading metadata only.
 
@@ -101,6 +102,8 @@ def check_inputs(
 
     if sliding_window_size < 0:
         raise ValueError("sliding_window_size must be non-negative.")
+    if local_indices is not None and local_kv is None:
+        raise ValueError("local_indices requires local_kv; local_kv=None requires local_indices=None.")
     if local_kv is None and sliding_window_size != 0:
         raise ValueError("local_kv=None requires sliding_window_size=0.")
 
@@ -116,11 +119,12 @@ def check_inputs(
         local_kv.ndim != 4
         or local_kv.shape[0] != batch
         or local_kv.shape[1] != kv_heads
-        or local_kv.shape[2] != sequence_length
         or local_kv.shape[3] != head_dim
+        or (local_indices is None and local_kv.shape[2] != sequence_length)
     ):
+        token_name = "sequence_length" if local_indices is None else "local_sequence_length"
         raise ValueError(
-            f"local_kv must have shape [batch, {kv_heads}, sequence_length, head_dim], got {list(local_kv.shape)}."
+            f"local_kv must have shape [batch, {kv_heads}, {token_name}, head_dim], got {list(local_kv.shape)}."
         )
     for name, values, keys, keys_name in (
         ("local_v", local_v, local_kv, "local_kv"),
@@ -137,14 +141,15 @@ def check_inputs(
     if local_v is not None and local_v.shape[-1] != sparse_v.shape[-1]:
         raise ValueError("local_v and sparse_v must have the same value width.")
 
-    if kv_indices.ndim != 3 or kv_indices.shape[0] != batch or kv_indices.shape[1] != sequence_length:
-        raise ValueError(
-            f"kv_indices must have shape [batch, sequence_length, num_topk], got {list(kv_indices.shape)}."
-        )
-    if kv_indices.dtype not in (torch.int32, torch.int64):
-        raise TypeError(f"kv_indices must be an integer tensor (int32 or int64), got {kv_indices.dtype}.")
-    if kv_indices.device != query.device:
-        raise ValueError(f"kv_indices must be on {query.device}, got {kv_indices.device}.")
+    for name, indices in (("kv_indices", kv_indices), ("local_indices", local_indices)):
+        if indices is None:
+            continue
+        if indices.ndim != 3 or indices.shape[0] != batch or indices.shape[1] != sequence_length:
+            raise ValueError(f"{name} must have shape [batch, sequence_length, num_topk], got {list(indices.shape)}.")
+        if indices.dtype not in (torch.int32, torch.int64):
+            raise TypeError(f"{name} must be an integer tensor (int32 or int64), got {indices.dtype}.")
+        if indices.device != query.device:
+            raise ValueError(f"{name} must be on {query.device}, got {indices.device}.")
 
     if attention_sink is not None:
         if attention_sink.dtype not in (query.dtype, torch.float32):

@@ -302,10 +302,11 @@ E4M3FN with matching weights.
 
 ## Gather attention and sparse MLA
 
-`gather_attn` takes a query, a local KV pool, a sparse KV pool, and selected sparse indices.
-Each key pool supplies its own values by default. The local window and sparse selections share one
-softmax. Packed selections are document-local; invalid indices are ignored and duplicates retain
-their multiplicity. The caller is responsible for sparse causality.
+`gather_attn` takes a query, a local KV pool, a sparse KV pool, and selected indices for them.
+Each key pool supplies its own values by default, and both selections share one softmax.
+By default the local branch is a causal window; optional `local_indices` selects rows from
+`local_kv` instead, letting both pools be sparse. Packed selections are document-local; invalid
+indices are ignored and duplicates retain their multiplicity.
 
 Inputs can be either:
 
@@ -318,7 +319,8 @@ The second component is already rotated by the model. It adds a score term, not 
 For query position `t`, let `M_t` be the **multiset union** of:
 
 - local positions `max(document_start, t - sliding_window_size + 1) <= j <= t`, including
-  the current position; and
+  the current position, or the valid selections from `local_indices[..., t, :]` when supplied;
+  and
 - valid sparse selections from every slot of `kv_indices[..., t, :]`.
 
 Each occurrence `i` supplies a key and a value `v_i` from its own pool. Duplicate sparse slots,
@@ -333,6 +335,10 @@ LSE    = log(Z)
 
 Bare tensors omit the rotary dot product. Without separate values, `v_i` is the key tensor
 or the latent component of a paired key.
+`local_indices` has shape `(batch_size, sequence_length, num_local_topk)` and follows
+`kv_indices`' document-local packing, `-1` padding, ignored-index, and duplicate rules, but
+indexes `local_kv` (using `cu_seqlens` when packed). It replaces the sliding window.
+Currently only `impl="reference"` supports it.
 The optional per-head sink `s_h = attention_sink[h]` is **unscaled**: it adds only to the
 softmax denominator and LSE, never to the value numerator. Without a sink, `s_h = -inf`.
 A row with no real keys returns zero output and its sink logit as LSE, or `-inf` without a

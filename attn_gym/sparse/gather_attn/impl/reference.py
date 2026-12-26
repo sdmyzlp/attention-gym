@@ -4,6 +4,12 @@ import torch
 from torch import Tensor
 
 
+def _resolve_indices(indices: Tensor, kv: Tensor, start, end, offset: int) -> tuple[Tensor, Tensor]:
+    """Resolve document-local indices into physical KV slots for one pool."""
+    valid = (indices >= 0) & (indices < end - start) & (start + indices < kv.shape[2])
+    return valid, torch.where(valid, indices, 0) + start + offset
+
+
 def _softmax_with_sink(logits: Tensor, attention_sink: Tensor) -> tuple[Tensor, Tensor]:
     """Return real-key probabilities and sink-inclusive LSE, including empty rows."""
     sink = attention_sink.to(logits.dtype)[None, :, None, None]
@@ -36,6 +42,7 @@ def gather_attn(
     local_rope: Tensor | None = None,
     local_v: Tensor | None = None,
     sparse_v: Tensor | None = None,
+    local_indices: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Gather actual slots, masking before dots so invalid NaNs cannot propagate.
 
@@ -44,24 +51,26 @@ def gather_attn(
     """
     batch, heads, tokens, _ = query.shape
     positions = torch.arange(tokens, device=query.device)
-    window = min(sliding_window_size, tokens)
-    local_indices = positions[:, None] - window + 1 + torch.arange(window, device=query.device)
-    local_valid = (local_indices >= 0).unsqueeze(0).expand(batch, -1, -1)
-    local_indices = local_indices.expand(batch, -1, -1)
-    offset = 0 if local_kv is None else tokens
+    documents = None
     if cu_seqlens is None:
-        sparse_valid = (kv_indices >= 0) & (kv_indices < sparse_kv.shape[2])
-        sparse_indices = torch.where(sparse_valid, kv_indices, 0) + offset
+        local_start = sparse_start = 0
+        local_end = 0 if local_kv is None else local_kv.shape[2]
+        sparse_end = sparse_kv.shape[2]
     else:
         documents = torch.searchsorted(cu_seqlens[1:], positions, right=True)
-        starts = cu_seqlens[documents]
-        local_valid = local_valid & (local_indices >= starts[None, :, None])
-        sparse_starts = cu_seqlens_k[documents][None, :, None]
-        sparse_ends = cu_seqlens_k[(documents + 1).clamp(max=cu_seqlens_k.shape[0] - 1)][None, :, None]
-        sparse_valid = (kv_indices >= 0) & (kv_indices < sparse_ends - sparse_starts)
-        sparse_indices = torch.where(sparse_valid, kv_indices, 0) + sparse_starts + offset
-    sparse_indices = torch.where(sparse_valid, sparse_indices, 0)
-    indices = torch.cat((local_indices, sparse_indices), dim=-1).long()
+        local_start = cu_seqlens[documents][:, None]
+        local_end = cu_seqlens[(documents + 1).clamp(max=cu_seqlens.shape[0] - 1)][:, None]
+        sparse_start = cu_seqlens_k[documents][:, None]
+        sparse_end = cu_seqlens_k[(documents + 1).clamp(max=cu_seqlens_k.shape[0] - 1)][:, None]
+    offset = 0 if local_kv is None else local_kv.shape[2]
+    window = min(sliding_window_size, tokens)
+    local_slots = positions[:, None] - window + 1 + torch.arange(window, device=query.device)
+    local_valid = (local_slots >= local_start).unsqueeze(0).expand(batch, -1, -1)
+    local_slots = local_slots.expand(batch, -1, -1)
+    if local_indices is not None:
+        local_valid, local_slots = _resolve_indices(local_indices, local_kv, local_start, local_end, 0)
+    sparse_valid, sparse_indices = _resolve_indices(kv_indices, sparse_kv, sparse_start, sparse_end, offset)
+    indices = torch.cat((local_slots, sparse_indices), dim=-1).long()
     valid = torch.cat((local_valid, sparse_valid), dim=-1)[:, None, :, :, None]
     kv_heads = sparse_kv.shape[1]
     accumulation_dtype = torch.promote_types(query.dtype, torch.float32)
